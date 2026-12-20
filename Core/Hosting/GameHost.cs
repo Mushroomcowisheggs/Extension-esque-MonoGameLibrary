@@ -78,7 +78,7 @@ namespace MonoGameLibrary.Core.Hosting {
         
         // Concurrency tracking
         private int _countActiveOperations = 0;
-        private readonly HashSet<int> _setActiveThreads = new HashSet<int>();
+        private readonly Dictionary<int, int> _mapOperationDepth = new Dictionary<int, int>();
         private readonly ManualResetEventSlim _eventOperationsIdle = new ManualResetEventSlim(true);
         
         // Shutdown election. Exactly one caller performs the cleanup; every other caller waits for that
@@ -628,7 +628,7 @@ namespace MonoGameLibrary.Core.Hosting {
         /// </summary>
         /// <exception cref="ObjectDisposedException">If the host is disposed or being disposed. </exception>
         private void EnterOperation() {
-            int threadId = Thread.CurrentThread.ManagedThreadId;
+            int idThread = Thread.CurrentThread.ManagedThreadId;
             lock (_lock) {
                 if (_flagDisposed) {
                     throw new ObjectDisposedException(
@@ -643,20 +643,36 @@ namespace MonoGameLibrary.Core.Hosting {
                     );
                 }
                 
-                _countActiveOperations += 1;
-                _setActiveThreads.Add(threadId);
-                _eventOperationsIdle.Reset();
+                // Prepare both counts before publishing either one. A failed insertion
+                // must not leave a phantom operation for the disposer to wait on.
+                int countNext = checked(_countActiveOperations + 1);
+                _mapOperationDepth.TryGetValue(idThread, out int depth);
+                _mapOperationDepth[idThread] = checked(depth + 1);
+                _countActiveOperations = countNext;
+                if (countNext == 1) {
+                    _eventOperationsIdle.Reset();
+                }
             }
         }
         
         /// <summary>
-        /// Decrements the active operation counter and removes the current thread.
-        /// Must be called in a finally block after lifecycle operations.
+        /// Closes one successful entry on the same thread, including exceptional exits.
+        /// Only the outermost exit removes the thread from the disposal guard.
         /// </summary>
         private void ExitOperation() {
-            int threadId = Thread.CurrentThread.ManagedThreadId;
+            int idThread = Thread.CurrentThread.ManagedThreadId;
             lock (_lock) {
-                _setActiveThreads.Remove(threadId);
+                if (!_mapOperationDepth.TryGetValue(idThread, out int depth)
+                    || depth <= 0 || _countActiveOperations < depth) {
+                    throw new InvalidOperationException(
+                        "ExitOperation requires a matching entry on the current thread."
+                    );
+                }
+                if (depth == 1) {
+                    _mapOperationDepth.Remove(idThread);
+                } else {
+                    _mapOperationDepth[idThread] = depth - 1;
+                }
                 _countActiveOperations -= 1;
                 if (_countActiveOperations == 0) {
                     _eventOperationsIdle.Set();
@@ -895,7 +911,7 @@ namespace MonoGameLibrary.Core.Hosting {
                     return;
                 }
                 // Reentrant call from within an active operation is forbidden.
-                if (_setActiveThreads.Contains(idCurrentThread)) {
+                if (_mapOperationDepth.ContainsKey(idCurrentThread)) {
                     ReportCleanupFailure(
                         new InvalidOperationException(
                             "Cannot dispose GameHost from within Update, Draw, Initialize or a module admission. "
