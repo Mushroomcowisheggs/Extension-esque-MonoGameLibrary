@@ -164,6 +164,8 @@ namespace MonoGameLibrary.Core.Hosting {
         /// participation a successful load could publish scheduling membership into a host whose lists
         /// were already cleared.
         /// <para>
+        /// The active content service cannot start a first late load. Withdrawal of the loading
+        /// participant is rejected until publication or rollback completes. 
         /// A failed late load withdraws the module from membership and rethrows. Under
         /// <see cref="FailurePolicy.Release"/> the host disposes it; under
         /// <see cref="FailurePolicy.Retain"/> the module stays in <see cref="Failure"/> and the caller
@@ -184,11 +186,7 @@ namespace MonoGameLibrary.Core.Hosting {
             AddModule(module, ScheduleOptions.Default);
         }
         
-        /// <summary>
-        /// Adds a module with the fixed schedule keys it is admitted under. 
-        /// </summary>
-        /// <param name="module">The module to add. </param>
-        /// <param name="options">The fixed update and draw order for this admission. </param>
+        /// <inheritdoc />
         public void AddModule(object module, ScheduleOptions options) {
             if (module == null) {
                 throw new ArgumentNullException(nameof(module));
@@ -215,6 +213,12 @@ namespace MonoGameLibrary.Core.Hosting {
                         );
                     }
                     
+                    if (_flagIsInitialized && ReferenceEquals(module, _serviceContent)
+                    && module is ILoadable && !_setLoaded.Contains(module)) {
+                        throw new InvalidOperationException(
+                            "The active content service cannot enter a fallible late load. "
+                        );
+                    }
                     if (_setModule.Contains(module)) {
                         throw new InvalidOperationException(
                             $"The module {module.GetType().FullName} has already been added. "
@@ -275,22 +279,23 @@ namespace MonoGameLibrary.Core.Hosting {
                     try {
                         SafeExecute("LoadContent", moduleLoadable, moduleLoadable.LoadContent);
                     } catch (Exception exception) {
-                        // Withdraw the module before deciding what the explicit policy does with it.
-                        RemoveModuleCore(module, flagKeepOwnership: false);
-                        if (_policyFailure == FailurePolicy.Release) {
-                            OwnershipRelease.ReleaseModule(
-                                module,
-                                ReportCleanupFailure,
-                                $"{GetType().Name}.AddModule",
-                                _ledgerOwnership
-                            );
-                        }
+                        // Keep the identity reserved through the ledger decision. A concurrent
+                        // admission must never see an absent member with a reusable Owned entry.
                         List<object> listRetained = new List<object>();
-                        if (_policyFailure == FailurePolicy.Retain) {
-                            // The caller owns the withdrawn participant from here on, so the transfer
-                            // is recorded instead of being inferred from the stage string.
-                            _ledgerOwnership.RecordTransferToCaller(module);
-                            listRetained.Add(module);
+                        try {
+                            if (_policyFailure == FailurePolicy.Release) {
+                                OwnershipRelease.ReleaseModule(
+                                    module,
+                                    ReportCleanupFailure,
+                                    $"{GetType().Name}.AddModule",
+                                    _ledgerOwnership
+                                );
+                            } else {
+                                _ledgerOwnership.RecordTransferToCaller(module);
+                                listRetained.Add(module);
+                            }
+                        } finally {
+                            RemoveModuleCore(module, flagKeepOwnership: false);
                         }
                         lock (_lock) {
                             _failure = new LifecycleFailure(
@@ -305,9 +310,10 @@ namespace MonoGameLibrary.Core.Hosting {
                     }
                     // The load succeeded, so the module may now join the per-frame schedule.
                     lock (_lock) {
+                        // Withdrawal must see the loaded mark and schedule entry together.
                         _setLoaded.Add(module);
+                        PublishSchedulingMembership(module, options);
                     }
-                    PublishSchedulingMembership(module, options);
                 }
             } finally {
                 ExitOperation();
@@ -324,8 +330,10 @@ namespace MonoGameLibrary.Core.Hosting {
         /// published snapshot before the withdrawal may still call the module once, because the
         /// snapshot is immutable by design.
         /// </remarks>
-        /// <exception cref="InvalidOperationException">Thrown if the module is not admitted or was
-        /// withdrawn already, the host is initializing, or the host is faulted. </exception>
+        /// <exception cref="InvalidOperationException">
+        /// Thrown if the module is not admitted or was withdrawn already, its late load is pending, 
+        /// the host is initializing, or the host is faulted. 
+        /// </exception>
         public void WithdrawModule(object module) {
             if (module == null) {
                 throw new ArgumentNullException(nameof(module));
@@ -355,6 +363,13 @@ namespace MonoGameLibrary.Core.Hosting {
                             $"The module {module.GetType().FullName} is not admitted by this host. "
                         );
                     }
+                    // Before initialization withdrawal is legal. After initialization an
+                    // admitted loadable lacks a loaded mark only during its first late load.
+                    if (_flagIsInitialized && module is ILoadable && !_setLoaded.Contains(module)) {
+                        throw new InvalidOperationException(
+                            "Cannot withdraw a module while its late load is pending."
+                        );
+                    }
                     RemoveModuleCore(module, flagKeepOwnership: true);
                 }
             } finally {
@@ -382,27 +397,17 @@ namespace MonoGameLibrary.Core.Hosting {
         /// </summary>
         /// <param name="module">The module to publish. </param>
         /// <param name="options">The fixed schedule keys supplied at admission. </param>
-        /// <returns><c>true</c> if the module participates in a schedule, otherwise <c>false</c>. </returns>
-        private bool PublishSchedulingMembership(object module, ScheduleOptions options) {
-            bool flagSchedulable = false;
-            lock (_lock) {
-                int indexAdmission;
-                if (!_indexAdmission.TryGetValue(module, out indexAdmission)) {
-                    indexAdmission = int.MaxValue;
-                }
-                if (module is IUpdateable participantUpdateable) {
-                    _schedule.AddUpdate(participantUpdateable, options.UpdateOrder, indexAdmission);
-                    flagSchedulable = true;
-                }
-                if (module is IDrawable participantDrawable) {
-                    _schedule.AddDraw(participantDrawable, options.DrawOrder, indexAdmission);
-                    flagSchedulable = true;
-                }
-            
+        /// <remarks>Callers hold the host lock from admission or late-load commit.</remarks>
+        private void PublishSchedulingMembership(object module, ScheduleOptions options) {
+            int indexAdmission = _indexAdmission[module];
+            if (module is IUpdateable participantUpdateable) {
+                _schedule.AddUpdate(participantUpdateable, options.UpdateOrder, indexAdmission);
             }
-            return flagSchedulable;
+            if (module is IDrawable participantDrawable) {
+                _schedule.AddDraw(participantDrawable, options.DrawOrder, indexAdmission);
+            }
         }
-        
+
         /// <summary>
         /// Rejects a scheduling participant that still exposes a public <c>Order</c> member. 
         /// </summary>

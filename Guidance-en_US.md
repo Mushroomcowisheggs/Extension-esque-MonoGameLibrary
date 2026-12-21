@@ -414,15 +414,17 @@ public void Update(FrameTime time) {
 
 ### Detailed Rules
 
-1. **If a module holds any `IDisposable` resources (including MonoGame `Texture2D`, `SoundEffect`, `SpriteBatch`, etc.), the module must implement `IDisposable`.**
-2. **Release all managed and unmanaged resources in `Dispose`**, and set references to `null`.
+1. **A module responsible for releasing an `IDisposable` resource must implement `IDisposable`.** Holding or injecting a reference alone grants no release authority.
+2. **Release all managed and unmanaged resources the module still owns in `Dispose`** and set released references to `null`. A borrower must not release a borrowed resource.
 3. **`Dispose` must be idempotent** (multiple calls must do no harm).
 4. **Call `GC.SuppressFinalize(this)`** to avoid unnecessary finalization.
-5. **If a module implements `IDisposable`, it should also dispose any child modules** in its own `Dispose` method (if it owns any).
+5. A module cleans up the child modules it owns. Treat a child independently owned by the host as borrowed.
 6. **The host will call `Dispose` on each module during shutdown**, but a module must not rely on the host to release its resources, as the host may crash or fail to invoke cleanup.
 7. **Do not throw exceptions from `Dispose`**. If an exception occurs, the host will catch it and report it via `OnError`, but it must not prevent other modules from being disposed.
 8. **A cleanup that releases several resources must attempt every release.** A release that throws consumes only itself: catch it per resource, report it through `ILogger`, and continue. One surrounding `try` abandons the remaining releases after the first failure, and the disposed flag the method has already set prevents a caller from retrying them. The host applies the same rule between participants; a participant applies it between its own resources.
 9. **Failure cleanup follows the explicit `FailurePolicy`.** `Release` lets the builder/host release the resources it accepted; `Retain` leaves them in the `Failure` record and transfers ownership to the caller. Neither behavior is implicit: the policy is required before `Build`.
+
+**Ownership and borrowing.** Identify who must release the resource (Owned), when another module may use it (Borrowed) and where release responsibility changes hands (Transferred). Transfer ends the former owner's authority. Continuing an existing loan across transfer requires an explicit continuity guarantee from the recipient. Frame-only loans must end before the synchronous operation returns. If A needs B's service during cleanup and both participate in the same reverse pass, acquire B before A and maintain the service until B's cleanup. Check the effective acquisition list independently of service registration, frame priority and latest admission. Before resuming composition after failure, review surviving bindings and references already injected.
 
 ### Example
 

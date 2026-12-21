@@ -36,6 +36,9 @@ namespace MonoGameLibrary.Core.Hosting {
         /// the module is removed again and the exception is rethrown; the host itself stays initialized.
         /// <see cref="FailurePolicy.Release"/> disposes the withdrawn module; 
         /// <see cref="FailurePolicy.Retain"/> leaves it in <see cref="Failure"/> for the caller.
+        /// The active content service cannot be admitted for a first late load. 
+        /// Until a late load commits or rolls back, the host rejects withdrawal of that participant. 
+        /// Other modules can still be admitted and withdrawn. 
         /// Under Retain the failed module is caller-owned and is not reusable.
         /// Modules are picked up by <see cref="Update"/>/<see cref="Draw"/> on the next frame. 
         /// A participant that implements <see cref="Lifecycle.IUpdateable"/> or <see cref="Lifecycle.IDrawable"/>
@@ -48,17 +51,25 @@ namespace MonoGameLibrary.Core.Hosting {
         void AddModule(object module);
         
         /// <summary>
-        /// Adds a module with the schedule keys the host uses for it. 
+        /// Adds a module with fixed update and draw priorities for this admission. 
         /// </summary>
-        /// <param name="module">The module to add. </param>
-        /// <param name="options">The fixed update and draw order for this admission. </param>
+        /// <param name="module">The module to add.</param>
+        /// <param name="options">The priorities to use, including explicit zero priorities.</param>
         /// <remarks>
-        /// The host copies <paramref name="options"/> into its schedule entry at admission and never reads
-        /// an order from the participant afterwards, so the scheduling key cannot be changed by mutating a
-        /// participant's own member. Use <see cref="AddModule(object)"/> only for participants that do not
-        /// participate in a schedule; that overload rejects a scheduling participant instead of admitting it at
-        /// order zero. Pass <c>new ScheduleOptions(0, 0)</c> when zero is the intended order.
+        /// After initialization, the host calls <c>LoadContent</c> on a loadable module 
+        /// before scheduling it. A module already loaded by this host skips that call on readmission. 
+        /// The host rejects withdrawal of the loading module until admission or rollback completes. 
+        /// <para>
+        /// If loading fails, the host rethrows the exception and remains initialized. 
+        /// <see cref="FailurePolicy.Release"/> releases the failed module. 
+        /// <see cref="FailurePolicy.Retain"/> transfers it to the caller. 
+        /// </para>
         /// </remarks>
+        /// <exception cref="InvalidOperationException">
+        /// The host is initializing or faulted, the module is already admitted or no longer eligible 
+        /// for admission, or adding the active content service would require loading it for the first 
+        /// time after initialization. 
+        /// </exception>
         void AddModule(object module, ScheduleOptions options);
         
         /// <summary>
@@ -85,8 +96,10 @@ namespace MonoGameLibrary.Core.Hosting {
         /// iterates a snapshot and would still load a module the call removed.
         /// </para>
         /// </remarks>
-        /// <exception cref="InvalidOperationException">Thrown if the module is not admitted or was
-        /// withdrawn already, the host is initializing, or the host is faulted. </exception>
+        /// <exception cref="InvalidOperationException">
+        /// Thrown if the module is not admitted or was withdrawn already, its late load is pending, 
+        /// the host is initializing, or the host is faulted. 
+        /// </exception>
         void WithdrawModule(object module);
         
         /// <summary>

@@ -15,8 +15,10 @@ namespace MonoGameLibrary.Core.Hosting {
         Release = 1,
         
         /// <summary>
-        /// The failing component retains every resource it accepted and exposes it through
-        /// <see cref="LifecycleFailure.RetainedObjects"/>; the caller owns the retained resources.
+        /// Inspect <see cref="LifecycleFailure.RetainedObjects"/> after failure.
+        /// After a failed GameHost.Initialize, call GameHost.Dispose to release the retained
+        /// resources. Do not dispose those objects separately. A failed GameBuilder.Build
+        /// or failed late module load transfers the listed objects to the caller for cleanup.
         /// </summary>
         Retain = 2
     }
